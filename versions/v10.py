@@ -1,0 +1,1821 @@
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+import argparse
+import math
+import time
+from collections import deque
+from ultralytics import YOLO
+from typing import Optional, Tuple, Dict, List
+
+
+class DepthEstimator:
+    """Monocular depth estimation using MiDaS or ZoeDepth"""
+
+    def __init__(
+        self, model_type="midas", device="cuda" if torch.cuda.is_available() else "cpu"
+    ):
+        self.device = device
+        self.model_type = model_type
+
+        print(f"Loading {model_type.upper()} depth model on {device}...")
+
+        if model_type == "zoedepth":
+            try:
+                self.model = torch.hub.load(
+                    "isl-org/ZoeDepth", "ZoeD_N", pretrained=True
+                )
+                print("✓ ZoeDepth loaded")
+            except Exception as e:
+                print(f"⚠ ZoeDepth failed: {str(e)[:100]}")
+                model_type = "midas"
+                self.model_type = "midas"
+
+        if model_type == "midas":
+            try:
+                self.model = torch.hub.load("intel-isl/MiDaS", "DPT_Large")
+                self.transform = torch.hub.load(
+                    "intel-isl/MiDaS", "transforms"
+                ).dpt_transform
+                print("✓ MiDaS DPT_Large loaded")
+            except:
+                self.model = torch.hub.load("intel-isl/MiDaS", "MiDaS_small")
+                self.transform = torch.hub.load(
+                    "intel-isl/MiDaS", "transforms"
+                ).small_transform
+                print("✓ MiDaS_small loaded")
+
+        self.model.to(self.device)
+        self.model.eval()
+
+        if self.device == "cuda":
+            self.model = self.model.half()
+            torch.backends.cudnn.benchmark = True
+
+        self.depth_cache = {}
+        self.cache_max_age = 5
+        self.frame_count = 0
+
+    @torch.no_grad()
+    def estimate_depth(self, frame, use_cache=True):
+        self.frame_count += 1
+
+        if use_cache and "depth_map" in self.depth_cache:
+            cache_age = self.frame_count - self.depth_cache.get("frame", 0)
+            if cache_age < self.cache_max_age:
+                return self.depth_cache["depth_map"]
+
+        if self.model_type == "zoedepth":
+            img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img_tensor = (
+                torch.from_numpy(img_rgb).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+            )
+            img_tensor = img_tensor.to(self.device)
+            if self.device == "cuda":
+                img_tensor = img_tensor.half()
+            depth = self.model.infer(img_tensor)
+            depth_map = depth.squeeze().cpu().numpy()
+        else:
+            img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img_tensor = self.transform(img_rgb).to(self.device)
+            if self.device == "cuda":
+                img_tensor = img_tensor.half()
+            depth = self.model(img_tensor)
+            depth = F.interpolate(
+                depth.unsqueeze(1),
+                size=frame.shape[:2],
+                mode="bicubic",
+                align_corners=False,
+            ).squeeze()
+            depth_map = depth.cpu().numpy()
+
+        if use_cache:
+            self.depth_cache = {"depth_map": depth_map, "frame": self.frame_count}
+
+        return depth_map
+
+    def get_object_depth(self, depth_map, bbox):
+        x1, y1, x2, y2 = map(int, bbox)
+        h, w = depth_map.shape
+        x1, x2 = max(0, min(x1, w - 1)), max(0, min(x2, w))
+        y1, y2 = max(0, min(y1, h - 1)), max(0, min(y2, h))
+
+        if x2 <= x1 or y2 <= y1:
+            return None, None, None
+
+        depth_roi = depth_map[y1:y2, x1:x2]
+        center_h, center_w = depth_roi.shape[0] // 2, depth_roi.shape[1] // 2
+        margin_h, margin_w = max(1, center_h // 3), max(1, center_w // 3)
+
+        center_roi = depth_roi[
+            center_h - margin_h : center_h + margin_h,
+            center_w - margin_w : center_w + margin_w,
+        ]
+
+        depth_values = center_roi.flatten()
+        p25, p75 = np.percentile(depth_values, [25, 75])
+        iqr = p75 - p25
+        lower_bound, upper_bound = p25 - 1.5 * iqr, p75 + 1.5 * iqr
+        filtered_depths = depth_values[
+            (depth_values >= lower_bound) & (depth_values <= upper_bound)
+        ]
+
+        if len(filtered_depths) > 0:
+            return (
+                float(np.mean(filtered_depths)),
+                float(np.median(filtered_depths)),
+                float(np.min(filtered_depths)),
+            )
+        return (
+            float(np.mean(center_roi)),
+            float(np.median(center_roi)),
+            float(np.min(center_roi)),
+        )
+
+    def visualize_depth_map(self, depth_map, colormap=cv2.COLORMAP_INFERNO):
+        depth_normalized = (depth_map - depth_map.min()) / (
+            depth_map.max() - depth_map.min() + 1e-8
+        )
+        depth_normalized = (depth_normalized * 255).astype(np.uint8)
+        return cv2.applyColorMap(depth_normalized, colormap)
+
+    def clear_cache(self):
+        self.depth_cache.clear()
+
+
+class FastDINOv2FeatureExtractor:
+    """GPU-optimized DINOv2"""
+
+    def __init__(
+        self,
+        model_name="dinov2_vits14",
+        device="cuda" if torch.cuda.is_available() else "cpu",
+    ):
+        self.device = device
+        print(f"Loading DINOv2: {model_name} on {device}")
+
+        self.model = torch.hub.load("facebookresearch/dinov2", model_name)
+        self.model.to(self.device)
+        self.model.eval()
+
+        if self.device == "cuda":
+            self.model = self.model.half()
+            torch.backends.cudnn.benchmark = True
+
+        self.patch_size = self.model.patch_size
+        self.embed_dim = self.model.embed_dim
+
+        self.mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(self.device)
+        self.std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(self.device)
+
+        if self.device == "cuda":
+            self.mean = self.mean.half()
+            self.std = self.std.half()
+
+        print(f"✓ DINOv2 loaded")
+
+    @torch.no_grad()
+    def extract_features(self, image_crop):
+        if image_crop is None or image_crop.size == 0:
+            return None
+
+        img_resized = cv2.resize(image_crop, (224, 224))
+        img_rgb = cv2.cvtColor(img_resized, cv2.COLOR_BGR2RGB)
+        img_tensor = (
+            torch.from_numpy(img_rgb).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+        )
+        img_tensor = img_tensor.to(self.device)
+
+        if self.device == "cuda":
+            img_tensor = img_tensor.half()
+
+        img_tensor = (img_tensor - self.mean) / self.std
+        features_dict = self.model.forward_features(img_tensor)
+
+        cls_token = features_dict["x_norm_clstoken"]
+        patch_tokens = features_dict["x_norm_patchtokens"]
+
+        if self.device == "cuda":
+            cls_token = cls_token.float()
+            patch_tokens = patch_tokens.float()
+
+        return {
+            "cls_token": cls_token.cpu().numpy(),
+            "patch_tokens": patch_tokens.cpu().numpy(),
+        }
+
+    def compute_similarity_gpu(self, features1, features2, mode="cls"):
+        if features1 is None or features2 is None:
+            return 0.0
+
+        if mode == "cls":
+            cls1 = torch.from_numpy(features1["cls_token"]).to(self.device)
+            cls2 = torch.from_numpy(features2["cls_token"]).to(self.device)
+            similarity = F.cosine_similarity(cls1, cls2, dim=-1)
+            return float(similarity.cpu().item())
+        elif mode == "patch":
+            patches1 = torch.from_numpy(features1["patch_tokens"][0]).to(self.device)
+            patches2 = torch.from_numpy(features2["patch_tokens"][0]).to(self.device)
+            patches1 = F.normalize(patches1, p=2, dim=-1)
+            patches2 = F.normalize(patches2, p=2, dim=-1)
+            similarity_matrix = torch.mm(patches1, patches2.T)
+            return float(similarity_matrix.mean().cpu().item())
+        elif mode == "multi":
+            cls_sim = self.compute_similarity_gpu(features1, features2, "cls")
+            patch_sim = self.compute_similarity_gpu(features1, features2, "patch")
+            return 0.6 * cls_sim + 0.4 * patch_sim
+
+        return 0.0
+
+
+class PIDController:
+    """PID Controller"""
+
+    def __init__(
+        self, kp=0.1, ki=0.01, kd=0.05, windup_guard=20.0, output_limits=(-1.0, 1.0)
+    ):
+        self.kp = kp
+        self.ki = ki
+        self.kd = kd
+        self.previous_error = 0
+        self.integral = 0
+        self.last_time = time.time()
+        self.windup_guard = windup_guard
+        self.output_limits = output_limits
+        self.errors_history = deque(maxlen=100)
+        self.p_term = 0
+        self.i_term = 0
+        self.d_term = 0
+
+    def compute(self, setpoint, process_variable):
+        current_time = time.time()
+        delta_time = current_time - self.last_time
+        if delta_time <= 0:
+            delta_time = 0.001
+
+        error = setpoint - process_variable
+        self.errors_history.append(error)
+
+        self.integral += error * delta_time
+        self.integral = np.clip(self.integral, -self.windup_guard, self.windup_guard)
+
+        derivative = (error - self.previous_error) / delta_time if delta_time > 0 else 0
+
+        self.p_term = self.kp * error
+        self.i_term = self.ki * self.integral
+        self.d_term = self.kd * derivative
+
+        output = self.p_term + self.i_term + self.d_term
+        output = np.clip(output, self.output_limits[0], self.output_limits[1])
+
+        self.previous_error = error
+        self.last_time = current_time
+
+        return output
+
+    def reset(self):
+        self.previous_error = 0
+        self.integral = 0
+        self.last_time = time.time()
+        self.errors_history.clear()
+        self.p_term = 0
+        self.i_term = 0
+        self.d_term = 0
+
+    def tune(self, kp=None, ki=None, kd=None):
+        if kp is not None:
+            self.kp = kp
+        if ki is not None:
+            self.ki = ki
+        if kd is not None:
+            self.kd = kd
+        self.reset()
+
+
+class AdvancedObjectTracker:
+    """Advanced tracker with comprehensive visualization"""
+
+    def __init__(
+        self,
+        model_path="yolo11n.pt",
+        conf_threshold=0.7,
+        use_dinov2=True,
+        use_depth=True,
+        depth_model="midas",
+        feature_threshold=0.7,
+        target_class=None,
+        similarity_mode="cls",
+        update_interval=3,
+        depth_interval=5,
+    ):
+        self.model = YOLO(model_path)
+        self.conf_threshold = conf_threshold
+        self.target_class = target_class
+
+        self.use_dinov2 = use_dinov2
+        self.feature_extractor = FastDINOv2FeatureExtractor() if use_dinov2 else None
+        self.feature_threshold = feature_threshold
+        self.similarity_mode = similarity_mode
+
+        self.use_depth = use_depth
+        self.depth_estimator = (
+            DepthEstimator(model_type=depth_model) if use_depth else None
+        )
+        self.depth_interval = depth_interval
+        self.current_depth_map = None
+
+        self.update_interval = update_interval
+        self.frame_count = 0
+
+        self.image_center_x = None
+        self.image_center_y = None
+        self.current_track_id = None
+        self.target_features = None
+        self.target_position = None
+        self.target_depth_history = deque(maxlen=20)
+
+        self.pid_x = PIDController(kp=0.1, ki=0.01, kd=0.05)
+        self.pid_y = PIDController(kp=0.1, ki=0.01, kd=0.05)
+        self.pid_z = PIDController(kp=0.05, ki=0.005, kd=0.02)
+
+        self.tracked_positions = deque(maxlen=60)
+        self.lost_track_counter = 0
+        self.max_lost_frames = 15
+
+        self.feature_similarities = deque(maxlen=100)
+        self.tracking_confidence = deque(maxlen=100)
+
+        self.fps_history = deque(maxlen=30)
+        self.last_time = time.time()
+
+        # Telemetry data
+        self.control_history = {
+            "x": deque(maxlen=200),
+            "y": deque(maxlen=200),
+            "z": deque(maxlen=200),
+        }
+        self.error_history = {
+            "x": deque(maxlen=200),
+            "y": deque(maxlen=200),
+            "z": deque(maxlen=200),
+        }
+        self.distance_history = deque(maxlen=200)
+        self.velocity_history = deque(maxlen=100)
+        self.last_position = None
+        self.last_position_time = time.time()
+
+        self.pixel_to_meter_ratio = 0.005
+
+    def setup_image_size(self, frame):
+        h, w = frame.shape[:2]
+        self.image_center_x = w // 2
+        self.image_center_y = h // 2
+
+    def detect_objects(self, frame):
+        results = self.model.track(
+            frame, persist=True, verbose=False, conf=self.conf_threshold
+        )
+        return results[0]
+
+    def extract_crop(self, frame, box):
+        xyxy = box.xyxy.cpu().numpy()[0]
+        x1, y1, x2, y2 = map(int, xyxy)
+        h, w = frame.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return frame[y1:y2, x1:x2]
+
+    def should_update_features(self):
+        return self.frame_count % self.update_interval == 0
+
+    def should_update_depth(self):
+        return self.frame_count % self.depth_interval == 0
+
+    def update_depth_map(self, frame):
+        if not self.use_depth or not self.should_update_depth():
+            return
+        self.current_depth_map = self.depth_estimator.estimate_depth(
+            frame, use_cache=True
+        )
+
+    def get_target_depth(self, box):
+        if not self.use_depth or self.current_depth_map is None:
+            return None, None, None
+
+        xyxy = box.xyxy.cpu().numpy()[0]
+        mean_depth, median_depth, min_depth = self.depth_estimator.get_object_depth(
+            self.current_depth_map, xyxy
+        )
+
+        if mean_depth is not None:
+            self.target_depth_history.append(median_depth)
+
+        return mean_depth, median_depth, min_depth
+
+    def update_target_features(self, frame, box):
+        if not self.use_dinov2 or not self.should_update_features():
+            return
+
+        crop = self.extract_crop(frame, box)
+        if crop is not None:
+            features = self.feature_extractor.extract_features(crop)
+            if features is not None:
+                self.target_features = features
+
+    def select_target(self, frame, results):
+        # Simple selection for now
+        if len(results.boxes) == 0:
+            self.lost_track_counter += 1
+            return None
+
+        best_idx = 0
+        best_conf = 0
+
+        for i, box in enumerate(results.boxes):
+            if self.target_class is not None:
+                cls = int(box.cls.item())
+                if cls != self.target_class:
+                    continue
+
+            conf = float(box.conf.item())
+            if conf > best_conf:
+                best_conf = conf
+                best_idx = i
+
+        box = results.boxes[best_idx]
+
+        if results.boxes.id is not None:
+            self.current_track_id = int(box.id.item())
+
+        xyxy = box.xyxy.cpu().numpy()[0]
+        center_x = (xyxy[0] + xyxy[2]) / 2
+        center_y = (xyxy[1] + xyxy[3]) / 2
+        self.target_position = (center_x, center_y)
+
+        self.update_target_features(frame, box)
+        self.lost_track_counter = 0
+
+        return box
+
+    def estimate_distance_meters(self, box):
+        if self.use_depth and len(self.target_depth_history) > 0:
+            depth = np.median(list(self.target_depth_history))
+            if self.depth_estimator.model_type == "zoedepth":
+                return depth
+            else:
+                return max(0.5, min(10.0, 100.0 / (depth + 1)))
+        else:
+            xyxy = box.xyxy.cpu().numpy()[0]
+            height = xyxy[3] - xyxy[1]
+            if height > 0:
+                distance = (1.7 * 500) / height
+                return max(0.5, min(15.0, distance))
+            return None
+
+    def estimate_velocity(self, current_position):
+        if self.last_position is None:
+            self.last_position = current_position
+            self.last_position_time = time.time()
+            return 0.0, 0.0, 0.0
+
+        current_time = time.time()
+        dt = current_time - self.last_position_time
+
+        if dt <= 0:
+            return 0.0, 0.0, 0.0
+
+        dx = current_position[0] - self.last_position[0]
+        dy = current_position[1] - self.last_position[1]
+
+        vx = self.pixel_to_meter_ratio * dx / dt
+        vy = self.pixel_to_meter_ratio * dy / dt
+        speed = math.sqrt(vx**2 + vy**2)
+
+        self.last_position = current_position
+        self.last_position_time = current_time
+
+        return vx, vy, speed
+
+    def compute_control_signals(self, box):
+        if box is None:
+            return None, None, None
+
+        xyxy = box.xyxy.cpu().numpy()[0]
+        center_x = (xyxy[0] + xyxy[2]) / 2
+        center_y = (xyxy[1] + xyxy[3]) / 2
+
+        self.tracked_positions.append((center_x, center_y))
+
+        control_x = self.pid_x.compute(self.image_center_x, center_x)
+        control_y = self.pid_y.compute(self.image_center_y, center_y)
+
+        if self.use_depth and len(self.target_depth_history) > 0:
+            current_depth = np.median(list(self.target_depth_history))
+            desired_depth = 50 if self.depth_estimator.model_type == "midas" else 3.0
+            control_z = self.pid_z.compute(desired_depth, current_depth)
+        else:
+            width = xyxy[2] - xyxy[0]
+            height = xyxy[3] - xyxy[1]
+            target_size = math.sqrt(width * height)
+            control_z = self.pid_z.compute(200, target_size)
+
+        # Store history
+        self.control_history["x"].append(control_x)
+        self.control_history["y"].append(control_y)
+        self.control_history["z"].append(control_z)
+
+        self.error_history["x"].append(
+            self.pid_x.previous_error * self.pixel_to_meter_ratio
+        )
+        self.error_history["y"].append(
+            self.pid_y.previous_error * self.pixel_to_meter_ratio
+        )
+        self.error_history["z"].append(self.pid_z.previous_error * 0.1)
+
+        return control_x, control_y, control_z
+
+    def update_fps(self):
+        current_time = time.time()
+        fps = 1.0 / (current_time - self.last_time + 1e-6)
+        self.fps_history.append(fps)
+        self.last_time = current_time
+        return fps
+
+    def draw_mini_graph(self, width, height, data, color, title, y_range=None):
+        """Draw a mini line graph"""
+        graph = np.ones((height, width, 3), dtype=np.uint8) * 30
+
+        if len(data) < 2:
+            cv2.putText(
+                graph, title, (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1
+            )
+            return graph
+
+        # Title
+        cv2.putText(
+            graph, title, (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1
+        )
+
+        # Borders
+        margin = 5
+        cv2.rectangle(
+            graph, (margin, 20), (width - margin, height - margin), (80, 80, 80), 1
+        )
+
+        # Plot area
+        plot_height = height - 25 - margin
+        plot_width = width - 2 * margin
+
+        data_list = list(data)
+
+        if y_range is None:
+            y_min, y_max = min(data_list), max(data_list)
+            y_range_val = max(abs(y_min), abs(y_max), 0.1)
+            y_min, y_max = -y_range_val, y_range_val
+        else:
+            y_min, y_max = y_range
+
+        # Zero line
+        if y_min < 0 < y_max:
+            zero_y = 20 + int((1 - (0 - y_min) / (y_max - y_min)) * plot_height)
+            cv2.line(graph, (margin, zero_y), (width - margin, zero_y), (60, 60, 60), 1)
+
+        # Plot data
+        points = []
+        for i, value in enumerate(data_list):
+            x = margin + int((i / max(len(data_list) - 1, 1)) * plot_width)
+            normalized = (value - y_min) / (y_max - y_min + 1e-8)
+            normalized = max(0, min(1, normalized))
+            y = 20 + int((1 - normalized) * plot_height)
+            points.append((x, y))
+
+        for i in range(1, len(points)):
+            cv2.line(graph, points[i - 1], points[i], color, 1, cv2.LINE_AA)
+
+        # Current value
+        if len(data_list) > 0:
+            curr_val = data_list[-1]
+            cv2.putText(
+                graph,
+                f"{curr_val:+.2f}",
+                (width - 55, 15),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                color,
+                1,
+            )
+
+        return graph
+
+    def create_side_panel(self, frame_height):
+        """Create right-side panel with multiple graphs"""
+        panel_width = 280
+        panel = np.ones((frame_height, panel_width, 3), dtype=np.uint8) * 20
+
+        graph_height = 100
+        y_offset = 10
+
+        # Control X graph
+        graph_x = self.draw_mini_graph(
+            panel_width - 20,
+            graph_height,
+            self.control_history["x"],
+            (0, 100, 255),
+            "Control X",
+            (-1.2, 1.2),
+        )
+        panel[y_offset : y_offset + graph_height, 10 : 10 + panel_width - 20] = graph_x
+        y_offset += graph_height + 15
+
+        # Control Y graph
+        graph_y = self.draw_mini_graph(
+            panel_width - 20,
+            graph_height,
+            self.control_history["y"],
+            (0, 255, 100),
+            "Control Y",
+            (-1.2, 1.2),
+        )
+        panel[y_offset : y_offset + graph_height, 10 : 10 + panel_width - 20] = graph_y
+        y_offset += graph_height + 15
+
+        # Control Z graph
+        graph_z = self.draw_mini_graph(
+            panel_width - 20,
+            graph_height,
+            self.control_history["z"],
+            (255, 100, 0),
+            "Control Z",
+            (-1.2, 1.2),
+        )
+        panel[y_offset : y_offset + graph_height, 10 : 10 + panel_width - 20] = graph_z
+        y_offset += graph_height + 15
+
+        # Distance graph
+        if len(self.distance_history) > 0:
+            graph_dist = self.draw_mini_graph(
+                panel_width - 20,
+                graph_height,
+                self.distance_history,
+                (100, 200, 255),
+                "Distance (m)",
+                (0, 10),
+            )
+            panel[y_offset : y_offset + graph_height, 10 : 10 + panel_width - 20] = (
+                graph_dist
+            )
+            y_offset += graph_height + 15
+
+        # PID Components visualization
+        if y_offset < frame_height - 150:
+            pid_viz = self.draw_pid_components(panel_width - 20, 120)
+            panel[y_offset : y_offset + 120, 10 : 10 + panel_width - 20] = pid_viz
+
+        return panel
+
+    def draw_pid_components(self, width, height):
+        """Visualize PID P, I, D components"""
+        panel = np.ones((height, width, 3), dtype=np.uint8) * 30
+
+        cv2.putText(
+            panel,
+            "PID Components",
+            (5, 15),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (255, 255, 255),
+            1,
+        )
+
+        y_offset = 30
+        bar_height = 15
+        max_width = width - 100
+
+        # X-axis PID
+        p_val = abs(self.pid_x.p_term)
+        i_val = abs(self.pid_x.i_term)
+        d_val = abs(self.pid_x.d_term)
+
+        max_val = max(p_val, i_val, d_val, 0.1)
+
+        cv2.putText(
+            panel,
+            "P:",
+            (5, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (255, 255, 255),
+            1,
+        )
+        p_width = int((p_val / max_val) * max_width)
+        cv2.rectangle(
+            panel, (25, y_offset - 10), (25 + p_width, y_offset), (0, 255, 0), -1
+        )
+        cv2.putText(
+            panel,
+            f"{self.pid_x.p_term:+.3f}",
+            (width - 65, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+
+        y_offset += 20
+        cv2.putText(
+            panel,
+            "I:",
+            (5, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (255, 255, 255),
+            1,
+        )
+        i_width = int((i_val / max_val) * max_width)
+        cv2.rectangle(
+            panel, (25, y_offset - 10), (25 + i_width, y_offset), (0, 150, 255), -1
+        )
+        cv2.putText(
+            panel,
+            f"{self.pid_x.i_term:+.3f}",
+            (width - 65, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+
+        y_offset += 20
+        cv2.putText(
+            panel,
+            "D:",
+            (5, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (255, 255, 255),
+            1,
+        )
+        d_width = int((d_val / max_val) * max_width)
+        cv2.rectangle(
+            panel, (25, y_offset - 10), (25 + d_width, y_offset), (255, 0, 150), -1
+        )
+        cv2.putText(
+            panel,
+            f"{self.pid_x.d_term:+.3f}",
+            (width - 65, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+
+        y_offset += 25
+        cv2.line(panel, (5, y_offset), (width - 5, y_offset), (80, 80, 80), 1)
+        y_offset += 15
+
+        # Total output
+        total_output = self.pid_x.p_term + self.pid_x.i_term + self.pid_x.d_term
+        cv2.putText(
+            panel,
+            "Total:",
+            (5, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (255, 255, 255),
+            1,
+        )
+        cv2.putText(
+            panel,
+            f"{total_output:+.3f}",
+            (width - 65, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (0, 255, 255),
+            1,
+        )
+
+        return panel
+
+    def create_bottom_panel(self, frame_width):
+        """Create bottom panel with comprehensive graphs"""
+        panel_height = 200
+        panel = np.ones((panel_height, frame_width, 3), dtype=np.uint8) * 25
+
+        # Divide into 3 sections
+        section_width = frame_width // 3
+
+        # Section 1: Error X, Y, Z
+        error_panel = self.draw_stacked_errors(section_width, panel_height)
+        panel[0:panel_height, 0:section_width] = error_panel
+
+        # Section 2: Control signals combined
+        control_panel = self.draw_combined_control(section_width, panel_height)
+        panel[0:panel_height, section_width : 2 * section_width] = control_panel
+
+        # Section 3: Metrics and stats
+        remaining_width = frame_width - 2 * section_width
+        stats_panel = self.draw_stats_panel(remaining_width, panel_height)
+        panel[0:panel_height, 2 * section_width : frame_width] = stats_panel
+
+        # Draw section dividers
+        cv2.line(
+            panel, (section_width, 0), (section_width, panel_height), (60, 60, 60), 2
+        )
+        cv2.line(
+            panel,
+            (2 * section_width, 0),
+            (2 * section_width, panel_height),
+            (60, 60, 60),
+            2,
+        )
+
+        return panel
+
+    def draw_stacked_errors(self, width, height):
+        """Draw stacked error graphs"""
+        panel = np.ones((height, width, 3), dtype=np.uint8) * 30
+
+        cv2.putText(
+            panel,
+            "POSITION ERRORS (meters)",
+            (10, 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            2,
+        )
+
+        if len(self.error_history["x"]) < 2:
+            return panel
+
+        margin_left = 50
+        margin_right = 20
+        margin_top = 35
+        margin_bottom = 20
+
+        plot_width = width - margin_left - margin_right
+        plot_height = height - margin_top - margin_bottom
+
+        # Draw axes
+        cv2.line(
+            panel,
+            (margin_left, margin_top),
+            (margin_left, height - margin_bottom),
+            (150, 150, 150),
+            2,
+        )
+        cv2.line(
+            panel,
+            (margin_left, height - margin_bottom),
+            (width - margin_right, height - margin_bottom),
+            (150, 150, 150),
+            2,
+        )
+
+        # Zero line
+        zero_y = margin_top + plot_height // 2
+        cv2.line(
+            panel,
+            (margin_left, zero_y),
+            (width - margin_right, zero_y),
+            (80, 80, 80),
+            1,
+        )
+
+        # Determine y-range
+        all_errors = (
+            list(self.error_history["x"])
+            + list(self.error_history["y"])
+            + list(self.error_history["z"])
+        )
+        if all_errors:
+            max_error = max(abs(min(all_errors)), abs(max(all_errors)), 0.1)
+            y_range = (-max_error * 1.1, max_error * 1.1)
+        else:
+            y_range = (-1, 1)
+
+        # Plot three error lines
+        for axis_name, color in [
+            ("x", (0, 100, 255)),
+            ("y", (0, 255, 100)),
+            ("z", (255, 100, 0)),
+        ]:
+            data = list(self.error_history[axis_name])
+            if len(data) < 2:
+                continue
+
+            points = []
+            for i, value in enumerate(data):
+                x = margin_left + int((i / max(len(data) - 1, 1)) * plot_width)
+                normalized = (value - y_range[0]) / (y_range[1] - y_range[0])
+                normalized = max(0, min(1, normalized))
+                y = margin_top + int((1 - normalized) * plot_height)
+                points.append((x, y))
+
+            for i in range(1, len(points)):
+                cv2.line(panel, points[i - 1], points[i], color, 2, cv2.LINE_AA)
+
+        # Y-axis labels
+        cv2.putText(
+            panel,
+            f"+{y_range[1]:.2f}",
+            (5, margin_top + 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+        cv2.putText(
+            panel,
+            "0.00",
+            (5, zero_y + 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+        cv2.putText(
+            panel,
+            f"{y_range[0]:.2f}",
+            (5, height - margin_bottom - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+
+        # Legend
+        legend_y = height - 15
+        cv2.putText(
+            panel,
+            "X",
+            (margin_left + 20, legend_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (0, 100, 255),
+            1,
+        )
+        cv2.putText(
+            panel,
+            "Y",
+            (margin_left + 60, legend_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (0, 255, 100),
+            1,
+        )
+        cv2.putText(
+            panel,
+            "Z",
+            (margin_left + 100, legend_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (255, 100, 0),
+            1,
+        )
+
+        return panel
+
+    def draw_combined_control(self, width, height):
+        """Draw combined control signals graph"""
+        panel = np.ones((height, width, 3), dtype=np.uint8) * 30
+
+        cv2.putText(
+            panel,
+            "CONTROL SIGNALS",
+            (10, 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            2,
+        )
+
+        if len(self.control_history["x"]) < 2:
+            return panel
+
+        margin_left = 50
+        margin_right = 20
+        margin_top = 35
+        margin_bottom = 20
+
+        plot_width = width - margin_left - margin_right
+        plot_height = height - margin_top - margin_bottom
+
+        # Draw axes
+        cv2.line(
+            panel,
+            (margin_left, margin_top),
+            (margin_left, height - margin_bottom),
+            (150, 150, 150),
+            2,
+        )
+        cv2.line(
+            panel,
+            (margin_left, height - margin_bottom),
+            (width - margin_right, height - margin_bottom),
+            (150, 150, 150),
+            2,
+        )
+
+        # Zero line
+        zero_y = margin_top + plot_height // 2
+        cv2.line(
+            panel,
+            (margin_left, zero_y),
+            (width - margin_right, zero_y),
+            (80, 80, 80),
+            1,
+        )
+
+        y_range = (-1.2, 1.2)
+
+        # Plot control signals
+        for axis_name, color in [
+            ("x", (0, 100, 255)),
+            ("y", (0, 255, 100)),
+            ("z", (255, 100, 0)),
+        ]:
+            data = list(self.control_history[axis_name])
+            if len(data) < 2:
+                continue
+
+            points = []
+            for i, value in enumerate(data):
+                x = margin_left + int((i / max(len(data) - 1, 1)) * plot_width)
+                normalized = (value - y_range[0]) / (y_range[1] - y_range[0])
+                normalized = max(0, min(1, normalized))
+                y = margin_top + int((1 - normalized) * plot_height)
+                points.append((x, y))
+
+            for i in range(1, len(points)):
+                cv2.line(panel, points[i - 1], points[i], color, 2, cv2.LINE_AA)
+
+        # Y-axis labels
+        cv2.putText(
+            panel,
+            "+1.2",
+            (5, margin_top + 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+        cv2.putText(
+            panel,
+            "0.0",
+            (10, zero_y + 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+        cv2.putText(
+            panel,
+            "-1.2",
+            (5, height - margin_bottom - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.3,
+            (200, 200, 200),
+            1,
+        )
+
+        # Current values
+        if len(self.control_history["x"]) > 0:
+            curr_x = list(self.control_history["x"])[-1]
+            curr_y = list(self.control_history["y"])[-1]
+            curr_z = list(self.control_history["z"])[-1]
+
+            val_y = height - 15
+            cv2.putText(
+                panel,
+                f"X:{curr_x:+.3f}",
+                (margin_left + 20, val_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (0, 100, 255),
+                1,
+            )
+            cv2.putText(
+                panel,
+                f"Y:{curr_y:+.3f}",
+                (margin_left + 90, val_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (0, 255, 100),
+                1,
+            )
+            cv2.putText(
+                panel,
+                f"Z:{curr_z:+.3f}",
+                (margin_left + 160, val_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (255, 100, 0),
+                1,
+            )
+
+        return panel
+
+    def draw_stats_panel(self, width, height):
+        """Draw statistics and telemetry panel"""
+        panel = np.ones((height, width, 3), dtype=np.uint8) * 30
+
+        cv2.putText(
+            panel,
+            "TELEMETRY",
+            (10, 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            2,
+        )
+
+        y_offset = 45
+        line_height = 22
+
+        # FPS
+        if len(self.fps_history) > 0:
+            avg_fps = np.mean(list(self.fps_history))
+            cv2.putText(
+                panel,
+                f"FPS: {avg_fps:.1f}",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (0, 255, 0),
+                1,
+            )
+            y_offset += line_height
+
+        # Distance
+        if len(self.distance_history) > 0:
+            curr_dist = list(self.distance_history)[-1]
+            avg_dist = np.mean(list(self.distance_history))
+            cv2.putText(
+                panel,
+                f"Distance: {curr_dist:.2f}m",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (100, 200, 255),
+                1,
+            )
+            y_offset += line_height
+            cv2.putText(
+                panel,
+                f"Avg Dist: {avg_dist:.2f}m",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.4,
+                (150, 150, 255),
+                1,
+            )
+            y_offset += line_height
+
+        # Velocity
+        if len(self.velocity_history) > 0:
+            avg_vel = np.mean(list(self.velocity_history))
+            cv2.putText(
+                panel,
+                f"Velocity: {avg_vel:.2f}m/s",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (255, 200, 0),
+                1,
+            )
+            y_offset += line_height
+
+        # Feature similarity
+        if self.use_dinov2 and len(self.feature_similarities) > 0:
+            sim = self.feature_similarities[-1]
+            sim_color = (0, 255, 0) if sim >= self.feature_threshold else (0, 165, 255)
+            cv2.putText(
+                panel,
+                f"Feature Sim: {sim:.3f}",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                sim_color,
+                1,
+            )
+            y_offset += line_height
+
+        # Tracking state
+        y_offset += 10
+        if self.lost_track_counter == 0:
+            cv2.putText(
+                panel,
+                "Status: TRACKING",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (0, 255, 0),
+                2,
+            )
+        else:
+            cv2.putText(
+                panel,
+                f"Status: LOST ({self.lost_track_counter})",
+                (15, y_offset),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (0, 0, 255),
+                2,
+            )
+        y_offset += line_height + 5
+
+        # PID Parameters
+        cv2.line(panel, (10, y_offset), (width - 10, y_offset), (80, 80, 80), 1)
+        y_offset += 15
+        cv2.putText(
+            panel,
+            "PID Parameters:",
+            (15, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (200, 200, 200),
+            1,
+        )
+        y_offset += 18
+
+        cv2.putText(
+            panel,
+            f"Kp: {self.pid_x.kp:.3f}",
+            (20, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (180, 180, 180),
+            1,
+        )
+        y_offset += 16
+        cv2.putText(
+            panel,
+            f"Ki: {self.pid_x.ki:.3f}",
+            (20, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (180, 180, 180),
+            1,
+        )
+        y_offset += 16
+        cv2.putText(
+            panel,
+            f"Kd: {self.pid_x.kd:.3f}",
+            (20, y_offset),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            (180, 180, 180),
+            1,
+        )
+
+        return panel
+
+    def visualize_tracking(self, frame, box, control_x, control_y, control_z):
+        """Main visualization with all overlays"""
+        result = frame.copy()
+        h, w = result.shape[:2]
+
+        # FPS in top-right corner
+        fps = self.update_fps()
+        cv2.putText(
+            result,
+            f"FPS: {fps:.1f}",
+            (w - 120, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 0),
+            2,
+        )
+
+        # Depth map overlay (top-left, small)
+        if self.use_depth and self.current_depth_map is not None:
+            depth_viz = self.depth_estimator.visualize_depth_map(self.current_depth_map)
+            depth_small = cv2.resize(depth_viz, (w // 6, h // 6))
+            y_end, x_end = depth_small.shape[0], depth_small.shape[1]
+            result[5 : 5 + y_end, 5 : 5 + x_end] = cv2.addWeighted(
+                result[5 : 5 + y_end, 5 : 5 + x_end], 0.5, depth_small, 0.5, 0
+            )
+            cv2.rectangle(result, (5, 5), (5 + x_end, 5 + y_end), (255, 255, 255), 2)
+            cv2.putText(
+                result,
+                "DEPTH",
+                (10, 5 + y_end + 15),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                (255, 255, 255),
+                1,
+            )
+
+        if box is None:
+            if self.lost_track_counter > 0:
+                cv2.putText(
+                    result,
+                    f"LOST TRACK ({self.lost_track_counter})",
+                    (w // 2 - 100, h // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 0, 255),
+                    2,
+                )
+            return result
+
+        # Get box info
+        xyxy = box.xyxy.cpu().numpy()[0]
+        x1, y1, x2, y2 = map(int, xyxy)
+        center_x = int((x1 + x2) / 2)
+        center_y = int((y1 + y2) / 2)
+
+        # Draw bounding box
+        box_color = (0, 255, 0)
+        if self.use_dinov2 and len(self.feature_similarities) > 0:
+            if self.feature_similarities[-1] < self.feature_threshold:
+                box_color = (0, 165, 255)
+
+        cv2.rectangle(result, (x1, y1), (x2, y2), box_color, 3)
+
+        # Draw center crosshair
+        cv2.drawMarker(
+            result, (center_x, center_y), (0, 255, 255), cv2.MARKER_CROSS, 25, 3
+        )
+
+        # Line from image center to object
+        cv2.line(
+            result,
+            (self.image_center_x, self.image_center_y),
+            (center_x, center_y),
+            (255, 0, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+        # Image center indicator
+        cv2.circle(
+            result, (self.image_center_x, self.image_center_y), 8, (0, 0, 255), -1
+        )
+        cv2.circle(
+            result, (self.image_center_x, self.image_center_y), 12, (255, 255, 255), 2
+        )
+
+        # Trajectory
+        if len(self.tracked_positions) > 1:
+            points = np.array(self.tracked_positions, dtype=np.int32)
+            for i in range(1, len(points)):
+                alpha = i / len(points)
+                color = (int(255 * (1 - alpha)), int(150 * alpha), int(255 * alpha))
+                cv2.line(
+                    result,
+                    tuple(points[i - 1]),
+                    tuple(points[i]),
+                    color,
+                    2,
+                    cv2.LINE_AA,
+                )
+
+        # Calculate metrics
+        distance_m = self.estimate_distance_meters(box)
+        if distance_m:
+            self.distance_history.append(distance_m)
+
+        vx, vy, speed = self.estimate_velocity((center_x, center_y))
+        self.velocity_history.append(speed)
+
+        # Info overlay (top-right panel with semi-transparent background)
+        panel_x = w - 260
+        panel_y = 60
+        panel_w = 250
+        panel_h = 180
+
+        overlay = result.copy()
+        cv2.rectangle(
+            overlay,
+            (panel_x, panel_y),
+            (panel_x + panel_w, panel_y + panel_h),
+            (0, 0, 0),
+            -1,
+        )
+        result = cv2.addWeighted(result, 0.7, overlay, 0.3, 0)
+
+        y = panel_y + 25
+        line_h = 22
+
+        # Class and ID
+        cls_name = self.model.names[int(box.cls.item())]
+        conf = float(box.conf.item())
+        label = f"{cls_name} {conf:.2f}"
+        if box.id is not None:
+            label = f"ID:{int(box.id.item())} " + label
+        cv2.putText(
+            result,
+            label,
+            (panel_x + 10, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            2,
+        )
+        y += line_h
+
+        # Distance
+        if distance_m:
+            cv2.putText(
+                result,
+                f"Dist: {distance_m:.2f}m",
+                (panel_x + 10, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (100, 200, 255),
+                1,
+            )
+            y += line_h
+
+        # Velocity
+        cv2.putText(
+            result,
+            f"Speed: {speed:.2f}m/s",
+            (panel_x + 10, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (255, 200, 0),
+            1,
+        )
+        y += line_h
+
+        # Offset from center
+        offset_x = self.pixel_to_meter_ratio * (center_x - self.image_center_x)
+        offset_y = self.pixel_to_meter_ratio * (center_y - self.image_center_y)
+        cv2.putText(
+            result,
+            f"Offset: ({offset_x:+.2f}, {offset_y:+.2f})m",
+            (panel_x + 10, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (200, 200, 200),
+            1,
+        )
+        y += line_h + 5
+
+        # Control signals
+        cv2.putText(
+            result,
+            "Control:",
+            (panel_x + 10, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (255, 255, 255),
+            1,
+        )
+        y += line_h - 5
+        if control_x is not None:
+            cv2.putText(
+                result,
+                f"X: {control_x:+.3f}",
+                (panel_x + 20, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (0, 100, 255),
+                1,
+            )
+            y += line_h - 8
+            cv2.putText(
+                result,
+                f"Y: {control_y:+.3f}",
+                (panel_x + 20, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (0, 255, 100),
+                1,
+            )
+            y += line_h - 8
+            cv2.putText(
+                result,
+                f"Z: {control_z:+.3f}",
+                (panel_x + 20, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (255, 100, 0),
+                1,
+            )
+
+        return result
+
+    def reset_tracking(self):
+        self.current_track_id = None
+        self.target_features = None
+        self.target_position = None
+        self.target_depth_history.clear()
+        self.tracked_positions.clear()
+        self.lost_track_counter = 0
+        self.pid_x.reset()
+        self.pid_y.reset()
+        self.pid_z.reset()
+        if self.depth_estimator:
+            self.depth_estimator.clear_cache()
+        print("✓ Tracking reset")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Advanced Tracker with Comprehensive Visualization"
+    )
+    parser.add_argument(
+        "--source", type=str, default="0", help="Video source (0=webcam)"
+    )
+    parser.add_argument(
+        "--source2", type=str, default=None, help="Second video source (optional)"
+    )
+    parser.add_argument("--model", type=str, default="yolo11n.pt", help="YOLO model")
+    parser.add_argument("--conf", type=float, default=0.5, help="Confidence threshold")
+    parser.add_argument(
+        "--depth-model", type=str, default="midas", choices=["midas", "zoedepth"]
+    )
+    parser.add_argument("--no-dinov2", action="store_true", help="Disable DINOv2")
+    parser.add_argument(
+        "--no-depth", action="store_true", help="Disable depth estimation"
+    )
+    parser.add_argument(
+        "--target-class", type=int, default=None, help="Target class ID"
+    )
+    parser.add_argument("--output", type=str, default=None, help="Output video path")
+    args = parser.parse_args()
+
+    print("Initializing Advanced Object Tracker...")
+    tracker = AdvancedObjectTracker(
+        model_path=args.model,
+        conf_threshold=args.conf,
+        use_dinov2=not args.no_dinov2,
+        use_depth=not args.no_depth,
+        depth_model=args.depth_model,
+        target_class=args.target_class,
+    )
+
+    source = args.source if not args.source.isdigit() else int(args.source)
+    cap = cv2.VideoCapture(source)
+
+    # Optional second source
+    cap2 = None
+    tracker2 = None
+    if args.source2:
+        src2 = args.source2 if not args.source2.isdigit() else int(args.source2)
+        cap2 = cv2.VideoCapture(src2)
+        if not cap2.isOpened():
+            print(
+                f"Warning: Could not open second source {args.source2}. Running single stream."
+            )
+            cap2 = None
+        else:
+            tracker2 = AdvancedObjectTracker(
+                model_path=args.model,
+                conf_threshold=args.conf,
+                use_dinov2=not args.no_dinov2,
+                use_depth=not args.no_depth,
+                depth_model=args.depth_model,
+                target_class=args.target_class,
+            )
+
+    if not cap.isOpened():
+        print(f"Error: Could not open {source}")
+        return
+
+    fps = int(cap.get(cv2.CAP_PROP_FPS)) or 30
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    if cap2:
+        fps2 = int(cap2.get(cv2.CAP_PROP_FPS)) or fps
+        width2 = int(cap2.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height2 = int(cap2.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        print(f"Source1: {source} | {width}x{height} @ {fps}FPS")
+        print(f"Source2: {args.source2} | {width2}x{height2} @ {fps2}FPS")
+    else:
+        print(f"Source: {source} | Resolution: {width}x{height} @ {fps}FPS")
+    print("\nControls:")
+    print("  'q' - Quit")
+    print("  'r' - Reset tracking")
+    print("  '+'/'-' - Adjust PID gains")
+    print("\nStarting...\n")
+
+    writer = None
+    if args.output:
+        # Output will be larger due to side and bottom panels
+        if cap2:
+            # Assume same resolution for both streams; each column gets +280 width and +200 height bottom panel
+            output_width = (width + 280) * 2
+            output_height = height + 200
+        else:
+            output_width = width + 280  # +280 for side panel
+            output_height = height + 200  # +200 for bottom panel
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(
+            args.output, fourcc, fps, (output_width, output_height)
+        )
+        print(f"Recording to: {args.output}")
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            tracker.frame_count += 1
+
+            if tracker.image_center_x is None:
+                tracker.setup_image_size(frame)
+
+            # Update depth
+            tracker.update_depth_map(frame)
+
+            # Detect and track
+            results = tracker.detect_objects(frame)
+            target_box = tracker.select_target(frame, results)
+
+            # Compute control
+            control_x, control_y, control_z = tracker.compute_control_signals(
+                target_box
+            )
+
+            # Visualize main tracking
+            main_viz = tracker.visualize_tracking(
+                frame, target_box, control_x, control_y, control_z
+            )
+
+            # Create side panel
+            side_panel = tracker.create_side_panel(main_viz.shape[0])
+
+            # Combine main + side for stream 1
+            combined_horizontal_1 = np.hstack([main_viz, side_panel])
+
+            # Process second stream if available
+            if cap2 and tracker2:
+                ret2, frame2 = cap2.read()
+                if not ret2:
+                    # If second stream ends, continue showing first
+                    cap2.release()
+                    cap2 = None
+                else:
+                    tracker2.frame_count += 1
+                    if tracker2.image_center_x is None:
+                        tracker2.setup_image_size(frame2)
+                    tracker2.update_depth_map(frame2)
+                    results2 = tracker2.detect_objects(frame2)
+                    target_box2 = tracker2.select_target(frame2, results2)
+                    cx2, cy2, cz2 = tracker2.compute_control_signals(target_box2)
+                    main_viz2 = tracker2.visualize_tracking(
+                        frame2, target_box2, cx2, cy2, cz2
+                    )
+                    side_panel2 = tracker2.create_side_panel(main_viz2.shape[0])
+                    combined_horizontal_2 = np.hstack([main_viz2, side_panel2])
+
+                    # Create bottom panels for both streams
+                    bottom_panel_1 = tracker.create_bottom_panel(
+                        combined_horizontal_1.shape[1]
+                    )
+                    bottom_panel_2 = tracker2.create_bottom_panel(
+                        combined_horizontal_2.shape[1]
+                    )
+
+                    # Align heights if minor mismatch
+                    if combined_horizontal_1.shape[0] != combined_horizontal_2.shape[0]:
+                        target_h = min(
+                            combined_horizontal_1.shape[0],
+                            combined_horizontal_2.shape[0],
+                        )
+                        combined_horizontal_1 = cv2.resize(
+                            combined_horizontal_1,
+                            (combined_horizontal_1.shape[1], target_h),
+                        )
+                        combined_horizontal_2 = cv2.resize(
+                            combined_horizontal_2,
+                            (combined_horizontal_2.shape[1], target_h),
+                        )
+                    # Top row: side-by-side
+                    top_row = np.hstack([combined_horizontal_1, combined_horizontal_2])
+                    # Bottom row: side-by-side identical graphs per stream
+                    if bottom_panel_1.shape[0] != bottom_panel_2.shape[0]:
+                        target_hb = min(
+                            bottom_panel_1.shape[0], bottom_panel_2.shape[0]
+                        )
+                        bottom_panel_1 = cv2.resize(
+                            bottom_panel_1, (bottom_panel_1.shape[1], target_hb)
+                        )
+                        bottom_panel_2 = cv2.resize(
+                            bottom_panel_2, (bottom_panel_2.shape[1], target_hb)
+                        )
+                    bottom_row = np.hstack([bottom_panel_1, bottom_panel_2])
+                    final_output = np.vstack([top_row, bottom_row])
+                # If cap2 just turned None in this iteration, fall back to single-stream layout below
+                if not cap2:
+                    bottom_panel = tracker.create_bottom_panel(
+                        combined_horizontal_1.shape[1]
+                    )
+                    final_output = np.vstack([combined_horizontal_1, bottom_panel])
+            else:
+                # Single stream layout
+                bottom_panel = tracker.create_bottom_panel(
+                    combined_horizontal_1.shape[1]
+                )
+                final_output = np.vstack([combined_horizontal_1, bottom_panel])
+
+            # Display
+            window_title = (
+                "Advanced Tracker (Dual) - DINOv2 + Depth + PID"
+                if cap2 and tracker2
+                else "Advanced Tracker - DINOv2 + Depth + PID"
+            )
+            cv2.imshow(window_title, final_output)
+
+            if writer is not None:
+                writer.write(final_output)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            elif key == ord("r"):
+                tracker.reset_tracking()
+                if tracker2:
+                    tracker2.reset_tracking()
+            elif key == ord("+"):
+                tracker.pid_x.tune(
+                    kp=tracker.pid_x.kp * 1.1,
+                    ki=tracker.pid_x.ki * 1.1,
+                    kd=tracker.pid_x.kd * 1.1,
+                )
+                tracker.pid_y.tune(
+                    kp=tracker.pid_y.kp * 1.1,
+                    ki=tracker.pid_y.ki * 1.1,
+                    kd=tracker.pid_y.kd * 1.1,
+                )
+                print(f"PID↑: Kp={tracker.pid_x.kp:.4f}")
+                if tracker2:
+                    tracker2.pid_x.tune(
+                        kp=tracker2.pid_x.kp * 1.1,
+                        ki=tracker2.pid_x.ki * 1.1,
+                        kd=tracker2.pid_x.kd * 1.1,
+                    )
+                    tracker2.pid_y.tune(
+                        kp=tracker2.pid_y.kp * 1.1,
+                        ki=tracker2.pid_y.ki * 1.1,
+                        kd=tracker2.pid_y.kd * 1.1,
+                    )
+            elif key == ord("-"):
+                tracker.pid_x.tune(
+                    kp=tracker.pid_x.kp * 0.9,
+                    ki=tracker.pid_x.ki * 0.9,
+                    kd=tracker.pid_x.kd * 0.9,
+                )
+                tracker.pid_y.tune(
+                    kp=tracker.pid_y.kp * 0.9,
+                    ki=tracker.pid_y.ki * 0.9,
+                    kd=tracker.pid_y.kd * 0.9,
+                )
+                print(f"PID↓: Kp={tracker.pid_x.kp:.4f}")
+                if tracker2:
+                    tracker2.pid_x.tune(
+                        kp=tracker2.pid_x.kp * 0.9,
+                        ki=tracker2.pid_x.ki * 0.9,
+                        kd=tracker2.pid_x.kd * 0.9,
+                    )
+                    tracker2.pid_y.tune(
+                        kp=tracker2.pid_y.kp * 0.9,
+                        ki=tracker2.pid_y.ki * 0.9,
+                        kd=tracker2.pid_y.kd * 0.9,
+                    )
+
+    except KeyboardInterrupt:
+        print("\nInterrupted by user")
+
+    finally:
+        cap.release()
+        if cap2:
+            cap2.release()
+        if writer:
+            writer.release()
+        cv2.destroyAllWindows()
+
+        print("\n=== Statistics ===")
+        print(f"Frames: {tracker.frame_count}")
+        if tracker.fps_history:
+            print(f"Avg FPS: {np.mean(list(tracker.fps_history)):.2f}")
+        if tracker.feature_similarities:
+            print(f"Avg Similarity: {np.mean(list(tracker.feature_similarities)):.3f}")
+        if tracker.distance_history:
+            print(f"Avg Distance: {np.mean(list(tracker.distance_history)):.2f}m")
+        if tracker2:
+            print("=== Stream 2 ===")
+            print(f"Frames: {tracker2.frame_count}")
+            if tracker2.fps_history:
+                print(f"Avg FPS: {np.mean(list(tracker2.fps_history)):.2f}")
+            if tracker2.feature_similarities:
+                print(
+                    f"Avg Similarity: {np.mean(list(tracker2.feature_similarities)):.3f}"
+                )
+            if tracker2.distance_history:
+                print(f"Avg Distance: {np.mean(list(tracker2.distance_history)):.2f}m")
+        print("==================")
+
+
+if __name__ == "__main__":
+    main()

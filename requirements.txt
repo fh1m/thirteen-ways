@@ -1,0 +1,3 @@
+numpy
+# only to run the versions themselves, and not for boat.py:
+# opencv-python torch torchvision ultralytics matplotlib transformers

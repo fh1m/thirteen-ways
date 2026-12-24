@@ -19,7 +19,7 @@ The first version was 578 lines. The thirteenth was 2,550. Here's what I kept ad
 | 11, 12 | A second way of seeing, with no neural network. Bigger graphs |
 | 13 | Both cameras' opinions blended with quaternions |
 
-In December 2026 I finally put all thirteen on the same pretend boat, to see how much better the last one steers.
+In December 2026 all thirteen finally went on the same pretend boat, to see how much better the last one steers.
 
 ```
             lines   kp   ki   kd      flat out  turns about  still swinging
@@ -66,6 +66,7 @@ The versions themselves want a camera, a graphics card and some patience.
 
 ## Being honest
 
+- **Who did what.** The thirteen versions and both rewrites are mine. `boat.py`, and noticing any of this, was a coding agent (Claude) that I set on them in December 2026.
 - **The boat's made up.** It turns, it's got drag, and it sees a tenth of a second late. A real one would give different percentages. It'd still give thirteen of the same.
 - **You could change the numbers with the keyboard** while it ran, ten per cent at a time. If I did, I didn't write it down.
 - **They steered a picture, on a desk.** I've no record of any of these thirteen driving a robot in water.
